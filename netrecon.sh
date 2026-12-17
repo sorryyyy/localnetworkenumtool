@@ -3,8 +3,10 @@
 #  netrecon.sh  -  drop-in recon for cloud VMs: where am I, who can I see, what can I reach
 #  Azure + AWS · stock Ubuntu only (bash, iproute2, iputils-ping, coreutils, mawk; curl/openssl if present)
 #  Nothing to install and no internet needed. Run as root for full coverage:   sudo bash netrecon.sh -h
+#  Also writes a JSON copy of the results for netrecon2csv.py (report table).
 #
-VERSION="1.0"
+VERSION="1.1"
+NR_ARGV="$*"
 
 # ═══════════════════════════════════════════════════════════════════════════════ sanity
 [ -n "${BASH_VERSION:-}" ] || { echo "Run with bash:  sudo bash $0" >&2; exit 1; }
@@ -18,7 +20,7 @@ export PATH="$PATH:/usr/sbin:/sbin"
 
 # ═══════════════════════════════════════════════════════════════════════════════ settings
 MAX_PREFIX=24; TCP_TIMEOUT=1; PAR=200; PORT_SPEC=default; DO_SCAN=1; DO_DUMP=1
-OUTFILE=""; TOKEN_DIR=""; EGRESS_HOST=""; USE_COLOR=1
+OUTFILE=""; JSON_FILE=""; TOKEN_DIR=""; EGRESS_HOST=""; USE_COLOR=1
 declare -a TARGETS=() BLACKHOLES=() AZ_CLIENT_IDS=()
 
 IMDS=${NR_IMDS:-169.254.169.254}
@@ -53,6 +55,8 @@ netrecon.sh - drop-in recon for cloud VMs (Azure + AWS, stock Ubuntu, nothing to
   -E HOST         your own all-ports listener (e.g. a VPS) for an extra raw egress test
   -k DIR          save captured cloud tokens/keys to DIR (chmod 600) - never printed
   -o FILE         also write a colour-free copy of the output to FILE
+  -j FILE         where to write the JSON results (default: next to -o FILE as .json,
+                  else ./netrecon-<host>-<time>.json) - feed these to netrecon2csv.py
   -M              skip the full IMDS metadata dump
   -S              skip the port scan
   --no-color      plain output
@@ -73,7 +77,7 @@ for _a in "$@"; do
   esac
 done
 set -- "${_args[@]}"
-while getopts ':t:b:p:m:T:P:c:E:k:o:MSh' _o; do
+while getopts ':t:b:p:m:T:P:c:E:k:o:j:MSh' _o; do
   case $_o in
     t) IFS=, read -r -a _x <<<"$OPTARG"; TARGETS+=("${_x[@]}") ;;
     b) IFS=, read -r -a _x <<<"$OPTARG"; BLACKHOLES+=("${_x[@]}") ;;
@@ -85,6 +89,7 @@ while getopts ':t:b:p:m:T:P:c:E:k:o:MSh' _o; do
     E) EGRESS_HOST=$OPTARG ;;
     k) TOKEN_DIR=$OPTARG ;;
     o) OUTFILE=$OPTARG ;;
+    j) JSON_FILE=$OPTARG ;;
     M) DO_DUMP=0 ;;
     S) DO_SCAN=0 ;;
     h) usage; exit 0 ;;
@@ -146,6 +151,42 @@ W=$(term_cols)
 KVW=20
 SEC_N=0; SEC_TOTAL=9; SEC_T0=0
 declare -a FINDINGS=() HINTS=()
+# JSON capture (written at the end by write_json; never printed)
+declare -a J_AZNIC=() J_AWSENI=() J_IF=() J_DNS=() J_DISC=() J_BH=() J_RT=() J_RULES=() J_AZID=() J_AWSROLE=() J_DISK=() \
+           J_LISTEN=() J_EST=() J_MOUNTS=() KBH_LINES=() UD_SECRETS=() UD_SOURCES=() EG_OPEN_STRONG=() EG_OPEN_SOFT=() \
+           EG_OPEN_CLOUD=() EG_CAV=() AWSR_MANAGED=() AWSR_INLINE=()
+declare -A HOST_RANGE=()
+jesc() { # JESC <- $1 escaped for a JSON string (colour codes and control characters dropped)
+  local s=${1//$'\e['*([0-9;])m/}
+  s=${s//\\/\\\\}; s=${s//\"/\\\"}; s=${s//$'\n'/\\n}; s=${s//$'\r'/}; s=${s//$'\t'/ }
+  JESC=${s//[$'\001'-$'\037'$'\177']/}
+}
+jo() { # jo KEY TYPE VALUE ... -> JSON object (TYPE: s string, n number, b bool, r raw JSON)
+  local out="{" sep="" k t v
+  while (( $# >= 3 )); do
+    k=$1 t=$2 v=$3; shift 3
+    out+="$sep\"$k\":"; sep=","
+    case $t in
+      s) jesc "$v"; out+="\"$JESC\"" ;;
+      n) if [[ $v =~ ^-?[0-9]+(\.[0-9]+)?$ ]]; then out+=$v; else out+=null; fi ;;
+      b) if [[ $v == 1 || $v == true ]]; then out+=true; else out+=false; fi ;;
+      r) out+=${v:-null} ;;
+    esac
+  done
+  printf '%s}' "$out"
+}
+ja() { # ja TYPE VALUE... -> JSON array (s strings, n numbers, r raw JSON); empty values skipped for n/r
+  local t=$1 out="[" sep="" v; shift
+  for v in "$@"; do
+    case $t in
+      s) jesc "$v"; out+="$sep\"$JESC\"" ;;
+      n) [[ $v =~ ^-?[0-9]+$ ]] || continue; out+="$sep$v" ;;
+      r) [[ -n $v ]] || continue; out+="$sep$v" ;;
+    esac
+    sep=","
+  done
+  printf '%s]' "$out"
+}
 PROG=0; { : >/dev/tty; } 2>/dev/null && PROG=1
 
 prog()       { (( PROG )) && printf '\r\e[K   %s%s ...%s' "$C_GRY" "$1" "$C_R" >/dev/tty 2>/dev/null; return 0; }
@@ -621,6 +662,7 @@ azure_meta() {
   kv "Image"          "${offer:-custom/unknown}${sku:+ / $sku}"
   kv "VM ID"          "$AZ_VMID"
   [[ -n $tags ]] && kv "Tags" "${tags//;/, }"
+  AZ_TAGS=$tags; AZ_IMAGE="${offer}${sku:+ / $sku}"
   for (( i = 0; i < 8; i++ )); do
     mac=$(azmd "network/interface/$i/macAddress") || break
     priv=(); pub=()
@@ -632,12 +674,13 @@ azure_meta() {
     (( i == 0 )) && AZ_SUBNET="$addr/$pfx"
     if (( ${#pub[@]} )); then AZ_PUBIP+="${pub[*]} "; finding INFO "Public IP on Azure NIC $i: ${pub[*]}"; fi
     kv "NIC $i" "$(join_by ', ' "${priv[@]}") in ${C_B}$addr/$pfx${C_R} · MAC $(fmt_mac "$mac") · public IP: ${pub[*]:-none}"
+    J_AZNIC+=("$(jo index n "$i" mac s "$(fmt_mac "$mac")" private_ips r "$(ja s "${priv[@]}")" public_ips r "$(ja s "${pub[@]}")" subnet s "$addr/$pfx")")
   done
   printf '\n   %sScope row (source):%s  %stenant %s / subscription %s / subnet %s%s\n' "$C_B" "$C_R" "$C_CYN" "${AZ_TENANT:-?}" "$AZ_SUB" "${AZ_SUBNET:-?}" "$C_R"
 }
 
 aws_meta() {
-  local doc parn macs mac b dev eni vpc sid scidr vcidr sgs sgids ips
+  local doc parn macs mac b dev eni vpc sid scidr vcidr sgs sgids ips; local -a _vc _sg _sgi _ip
   AWS_V1=0; imds_get /latest/meta-data/instance-id >/dev/null && AWS_V1=1
   AWS_IID=$(awsmd meta-data/instance-id); AWS_TYPE=$(awsmd meta-data/instance-type); AWS_AMI=$(awsmd meta-data/ami-id)
   AWS_AZ=$(awsmd meta-data/placement/availability-zone); AWS_REGION=$(awsmd meta-data/placement/region)
@@ -646,6 +689,7 @@ aws_meta() {
   [[ -z $AWS_REGION ]] && AWS_REGION=$(jget region <<<"$doc")
   AWS_PUBIP=$(awsmd meta-data/public-ipv4)
   parn=$(awsmd meta-data/iam/info | jget InstanceProfileArn)
+  AWS_PROFILE_ARN=$parn; AWS_NAME=$(awsmd meta-data/tags/instance/Name 2>/dev/null)
   KVW=20
   kv "Platform"    "${C_B}Amazon Web Services${C_R}"
   kv "Account"     "$AWS_ACCOUNT"
@@ -655,12 +699,15 @@ aws_meta() {
   for mac in $macs; do
     mac=${mac%/}; b="meta-data/network/interfaces/macs/$mac"
     dev=$(awsmd "$b/device-number"); eni=$(awsmd "$b/interface-id"); vpc=$(awsmd "$b/vpc-id"); sid=$(awsmd "$b/subnet-id")
-    scidr=$(awsmd "$b/subnet-ipv4-cidr-block"); vcidr=$(awsmd "$b/vpc-ipv4-cidr-blocks" | paste -sd, -)
-    sgs=$(awsmd "$b/security-groups" | paste -sd, -); sgids=$(awsmd "$b/security-group-ids" | paste -sd, -)
-    ips=$(awsmd "$b/local-ipv4s" | paste -sd, -)
+    scidr=$(awsmd "$b/subnet-ipv4-cidr-block")
+    mapfile -t _vc < <(awsmd "$b/vpc-ipv4-cidr-blocks"); mapfile -t _sg < <(awsmd "$b/security-groups")
+    mapfile -t _sgi < <(awsmd "$b/security-group-ids"); mapfile -t _ip < <(awsmd "$b/local-ipv4s")
+    vcidr=$(join_by , "${_vc[@]}"); sgs=$(join_by , "${_sg[@]}"); sgids=$(join_by , "${_sgi[@]}"); ips=$(join_by , "${_ip[@]}")
     if [[ ${dev:-0} == 0 || -z ${AWS_VPC:-} ]]; then AWS_VPC=$vpc; AWS_SUBNET=$sid; AWS_SUBNET_CIDR=$scidr; AWS_VPC_CIDRS=$vcidr; fi
     kv "ENI ${dev:-?}" "$eni · ${ips//,/, } in ${C_B}$scidr${C_R} ($sid) · $vpc (${vcidr//,/, })"
     kv "  security groups" "${sgs//,/, } ${C_GRY}(${sgids//,/, })${C_R}"
+    J_AWSENI+=("$(jo device s "$dev" eni s "$eni" ips r "$(ja s "${_ip[@]}")" subnet_id s "$sid" subnet_cidr s "$scidr" vpc_id s "$vpc" \
+                  vpc_cidrs r "$(ja s "${_vc[@]}")" security_groups r "$(ja s "${_sg[@]}")" security_group_ids r "$(ja s "${_sgi[@]}")")")
   done
   kv "Public IP"   "${AWS_PUBIP:-none}"
   kv "IAM profile" "${parn:-none}"
@@ -680,6 +727,7 @@ sec_where() {
   fq=$(timeout 2 hostname -f 2>/dev/null)
   KVW=20
   [[ $fq == "$(hostname)" ]] && fq=""
+  RUN_OS=$os; RUN_KERNEL=$(uname -r); RUN_FQDN=$fq
   kv "Hostname" "$(hostname)${fq:+  ${C_GRY}(fqdn $fq)${C_R}}"
   kv "OS"       "$os · kernel $(uname -r) · $(uname -m)"
   kv "Uptime"   "$(uptime -p 2>/dev/null | sed 's/^up //')"
@@ -806,6 +854,7 @@ sec_network() {
     [[ $name =~ ^(docker|br-|veth|virbr|cni|flannel|cali|vxlan|lxc|lxd|kube|cilium|weave) ]] && note="container/virtual"
     v4=$(ip -o -4 addr show dev "$name" 2>/dev/null | awk '{print $4}' | paste -sd, -)
     v6=$(ip -o -6 addr show dev "$name" scope global 2>/dev/null | awk '{print $4}' | paste -sd, -)
+    J_IF+=("$(jo name s "$name" state s "$state" mac s "$mac" mtu n "$mtu" ipv4 r "$(ja s ${v4//,/ })" ipv6 r "$(ja s ${v6//,/ })" note s "$note")")
     case $state in UP) state="${C_GRN}UP${C_R}" ;; DOWN) state="${C_RED}DOWN${C_R}" ;; esac
     rows+=("$(row "$name" "$state" "$mac" "$mtu" "${v4:--}" "${v6:--}" "$note")")
   done < <(ip -o link show 2>/dev/null)
@@ -830,13 +879,16 @@ sec_network() {
   kv "resolv.conf" "${stub:-none}$( [[ $stub == 127.0.0.53 ]] && printf ' %s(systemd-resolved stub)%s' "$C_GRY" "$C_R")"
   search=$(awk '$1 == "search" || $1 == "domain" { for (i = 2; i <= NF; i++) print $i }' /etc/resolv.conf /run/systemd/resolve/resolv.conf 2>/dev/null | sort -u | paste -sd' ' -)
   [[ -n $search ]] && kv "Search domains" "$search"
+  NET_SEARCH=$search
   for s in "${ns[@]}"; do
     [[ $s == 127.0.0.53 ]] && continue
     lab=$(dns_label "$s")
+    local ans=0 rcn=""
     if valid_ip "$s"; then
-      if resp=$(dns_q "$s" example.com udp); then resp="${C_GRN}answers${C_R} ($(rcode_name "${resp%% *}") for example.com)"; else resp="${C_RED}no answer${C_R}"; fi
+      if resp=$(dns_q "$s" example.com udp); then ans=1; rcn=$(rcode_name "${resp%% *}"); resp="${C_GRN}answers${C_R} ($rcn for example.com)"; else resp="${C_RED}no answer${C_R}"; fi
     else resp="${C_GRY}IPv6, not probed${C_R}"; fi
     kv "Upstream" "$s ${C_GRY}$lab${C_R} · $resp"
+    J_DNS+=("$(jo ip s "$s" type s "$lab" answers b "$ans" rcode s "$rcn")")
     [[ $lab == custom* ]] && ! in_local "$s" && HINTS+=("$s|custom DNS server")
   done
 
@@ -889,6 +941,7 @@ sec_network() {
   v6g=$(ip -o -6 addr show scope global 2>/dev/null | awk '{print $2 " " $4}' | paste -sd, -)
   kv "IPv6" "${v6g:-no global IPv6 address}"
   HAS_V6=0; [[ -n $v6g && -n $(ip -6 route show default 2>/dev/null) ]] && HAS_V6=1
+  NET_FWD=$fwd; NET_V6=$v6g
   sec_done
 }
 
@@ -948,7 +1001,11 @@ discover_range() {
   mapfile -t all < <(cidr_hosts "$cidr")
   for ip in "${all[@]}"; do [[ $SELF_IPS == *" $ip "* ]] || ips+=("$ip"); done
   sub "$cidr" "($desc · ${#ips[@]} addresses)"
-  if (( ${#ips[@]} == 0 )); then none "Nothing to probe besides this host"; return; fi
+  if (( ${#ips[@]} == 0 )); then
+    none "Nothing to probe besides this host"
+    J_DISC+=("$(jo range s "$cidr" kind s "$( (( islocal )) && echo local || echo target)" device s "$dev" probed n 0 live n 0 hosts r "[]")")
+    return
+  fi
   local -A reserved=()
   if (( islocal )) && [[ $CLOUD == azure || $CLOUD == aws ]]; then
     ip2int_v "${cidr%/*}"; base=$INT
@@ -1011,6 +1068,14 @@ discover_range() {
   printf '\n'
   if (( ${#live[@]} )); then tbl "${rows[@]}"; else none "No live hosts found in $cidr"; fi
   R_SUM+=("$cidr|$nlive|$n_icmp|$n_tcp|$n_arp|$n_dns|$desc")
+  local -a hj=()
+  for ip in "${live[@]}"; do
+    HOST_RANGE[$ip]=$cidr
+    hj+=("$(jo ip s "$ip" evidence r "$(ja s ${EVID[$ip]})" reserved b "${reserved[$ip]:-0}" ptr s "${PTR[$ip]:-}" ttl n "${TTL[$ip]:-}" \
+              mac s "${MAC[$ip]:-}" open r "$(ja n ${DOPEN[$ip]:-})" rst r "$(ja n ${DRST[$ip]:-})")")
+  done
+  J_DISC+=("$(jo range s "$cidr" kind s "$( (( islocal )) && echo local || echo target)" device s "$dev" probed n "${#ips[@]}" live n "$nlive" \
+                 icmp n "$n_icmp" tcp n "$n_tcp" arp n "$n_arp" dns n "$n_dns" arp_note s "$arp_note" hosts r "$(ja r "${hj[@]}")")")
 }
 
 sec_discovery() {
@@ -1045,6 +1110,7 @@ sec_portscan() {
       *)      SFILT[$ip]=$(( ${SFILT[$ip]:-0} + 1 )) ;;
     esac
   done < <(for ip in "${SCAN_HOSTS[@]}"; do for p in "${PORTS[@]}"; do printf '%s %s\n' "$ip" "$p"; done; done | tcp_sweep 2>/dev/null)
+  SCAN_DONE=1
   prog "Grabbing banners"
   while IFS=$'\t' read -r k b; do [[ -n $k ]] && BANNER[$k]=$b; done < <(for ip in "${!SOPEN[@]}"; do for p in ${SOPEN[$ip]}; do printf '%s %s\n' "$ip" "$p"; done; done | banner_sweep 2>/dev/null)
   prog_clear
@@ -1278,6 +1344,8 @@ az_identity_one() { # [CLIENT_ID]
   fi
   az_rbac "$tok" "$oid" "$name"
   ID_SUMMARY+=("Azure $kind '$name' · $gsum · $RBAC_SUM")
+  J_AZID+=("$(jo kind s "$kind" name s "$name" client_id s "$appid" object_id s "$oid" tenant_id s "$tid" resource_id s "$mirid" \
+                 graph_roles r "$(ja s "${roles[@]}")" entra_roles r "$(ja s "${wn[@]}")" rbac s "$RBAC_SUM")")
   return 0
 }
 
@@ -1339,6 +1407,7 @@ print_policy() { # NAME DOC
 aws_enum_role() { # ROLE
   local role=$1 f=$TMPD/aws.$RANDOM pn pa i ver doc
   local -a names=() arns=() inl=()
+  AWSR_CALLER=""; AWSR_MANAGED=(); AWSR_INLINE=()
   if ! have openssl; then kv "Privileges" "can't sign AWS API calls without openssl"; ID_SUMMARY+=("AWS role '$role'"); return; fi
   aws_call sts "$AWS_REGION" "sts.$AWS_REGION.amazonaws.com" "Action=GetCallerIdentity&Version=2011-06-15" "$f"
   [[ $AWS_CODE == 000 ]] && aws_call sts us-east-1 sts.amazonaws.com "Action=GetCallerIdentity&Version=2011-06-15" "$f"
@@ -1351,12 +1420,13 @@ aws_enum_role() { # ROLE
     return
   fi
   AWS_API_OK=1
-  if [[ $AWS_CODE == 200 ]]; then kv "Caller (STS)" "$(xml_val Arn "$f")"; else kv "Caller (STS)" "HTTP $AWS_CODE: $(xml_val Message "$f")"; fi
+  if [[ $AWS_CODE == 200 ]]; then AWSR_CALLER=$(xml_val Arn "$f"); kv "Caller (STS)" "$AWSR_CALLER"; else kv "Caller (STS)" "HTTP $AWS_CODE: $(xml_val Message "$f")"; fi
   aws_call iam us-east-1 iam.amazonaws.com "Action=ListAttachedRolePolicies&RoleName=$(uri_enc "$role")&Version=2010-05-08" "$f"
   local msum="managed: ?" isum="inline: ?"
   case $AWS_CODE in
     200)
       mapfile -t names < <(xml_vals PolicyName "$f"); mapfile -t arns < <(xml_vals PolicyArn "$f")
+      AWSR_MANAGED=("${names[@]}")
       msum="managed: ${names[*]:-none}"
       if (( ${#names[@]} == 0 )); then kv "Managed policies" "none"; fi
       for i in "${!names[@]}"; do
@@ -1381,6 +1451,7 @@ aws_enum_role() { # ROLE
   aws_call iam us-east-1 iam.amazonaws.com "Action=ListRolePolicies&RoleName=$(uri_enc "$role")&Version=2010-05-08" "$f"
   if [[ $AWS_CODE == 200 ]]; then
     mapfile -t inl < <(xml_vals member "$f")
+    AWSR_INLINE=("${inl[@]}")
     isum="inline: ${inl[*]:-none}"
     (( ${#inl[@]} )) || kv "Inline policies" "none"
     for pn in "${inl[@]}"; do
@@ -1409,6 +1480,8 @@ aws_identity() {
     kv "Access key ID" "$(mask "$AWS_AK") ${C_GRY}(temporary STS creds, expire $exp; secret + token not shown)${C_R}"
     save_secret "aws_${role}.credentials" "[$role]"$'\n'"aws_access_key_id = $AWS_AK"$'\n'"aws_secret_access_key = $AWS_SK"$'\n'"aws_session_token = $AWS_TOK"
     aws_enum_role "$role"
+    J_AWSROLE+=("$(jo name s "$role" access_key_id s "$(mask "$AWS_AK")" caller s "${AWSR_CALLER:-}" api_reachable b "${AWS_API_OK:-0}" \
+                     managed_policies r "$(ja s "${AWSR_MANAGED[@]}")" inline_policies r "$(ja s "${AWSR_INLINE[@]}")")")
   done
 }
 
@@ -1421,14 +1494,14 @@ ud_report() { # LABEL FILE
   [[ -s $f ]] || return 0
   if grep -qvE '^[A-Za-z0-9+/=]*$' "$f" 2>/dev/null; then :; else base64 -d "$f" > "$f.b64" 2>/dev/null && [[ -s $f.b64 ]] && f=$f.b64; fi
   if gzip -t "$f" 2>/dev/null; then gzip -dc "$f" > "$f.gz.txt" 2>/dev/null && f=$f.gz.txt; fi
-  size=$(wc -c < "$f"); UD_FOUND=1
+  size=$(wc -c < "$f"); UD_FOUND=1; UD_SOURCES+=("$label ($size bytes)")
   first=$(head -n1 "$f" | tr -d '\0\r' | cut -c1-60)
   kv "$label" "$size bytes · first line: $first"
   hits=$(tr -d '\0' < "$f" | secret_scan)
   if [[ -n $hits ]]; then
     warn "Possible secrets in $label (values masked):"
     while read -r l; do note "$l"; done <<<"$hits"
-    finding HIGH "Possible secrets in $label"
+    finding HIGH "Possible secrets in $label"; UD_SECRETS+=("$label")
   else note "no obvious secrets (keyword scan)"; fi
 }
 userdata_check() {
@@ -1529,6 +1602,8 @@ disk_creds() {
     done
   fi
   if (( ${#rows[@]} > 1 )); then tbl "${rows[@]}"; else none "Nothing found in readable homes, the environment or process environments"; fi
+  local r a b c
+  for r in "${rows[@]:1}"; do IFS=$US read -r a b c <<<"$r"; J_DISK+=("$(jo location s "$a" type s "$b" details s "$c")"); done
   (( unread )) && note "$unread home dir(s) not readable as $(id -un) - run as root to cover them"
   DISK_SUM=$(( ${#rows[@]} - 1 ))
 }
@@ -1884,6 +1959,7 @@ eg_verdict() {
   [[ ${EG_RES[dns_sys]:-} == OPEN ]] && finding LOW "External DNS resolution via platform resolver (DNS exfil channel)"
   [[ ${EG_RES[az_blob]:-} == OPEN ]] && finding MED "Third-party Azure Storage reachable (storage exfil path)"
   EG_SUM="$VERDICT ($VCLASS)$( [[ ${EG_RES[dns_sys]:-} == OPEN ]] && echo ' · external DNS resolves (exfil channel)')"
+  EG_OPEN_STRONG=("${strong[@]}"); EG_OPEN_SOFT=("${soft[@]}"); EG_OPEN_CLOUD=("${cloud[@]}"); EG_CAV=("${cav[@]}"); EG_PR=$pr; EG_PT=$pt
 }
 
 # ═══════════════════════════════════════════════════════════════════════════════ 8. routing & blackholes
@@ -1915,7 +1991,7 @@ trace_hops() { # IP -> "hop > hop > ..." via TTL-limited pings (1..6)
   join_by ' > ' "${hops[@]}"
 }
 bh_verify() { # CIDR
-  local net p base size k a s o kd ip port st hops verdict
+  local net p base size k a s o kd ip port st hops verdict mbox=0
   local -a smp=() icmp_ok=() icmp_err=() t_open=() t_rst=() t_unr=(); local -A seen=()
   net=$(norm_cidr "$1"); p=${net#*/}; ip2int_v "${net%/*}"; base=$INT; size=$(( 1 << (32 - p) ))
   if (( p >= 31 )); then for (( k = 0; k < size; k++ )); do smp+=("$(int2ip $(( base + k )))"); done
@@ -1949,7 +2025,7 @@ bh_verify() { # CIDR
     (( ${#t_open[@]} )) && note "TCP open: ${t_open[*]:0:10}"
     (( ${#t_rst[@]} )) && note "TCP RST (path open, nothing listening): ${t_rst[*]:0:10}"
     local -A sig=(); local sp; for s in "${smp[@]}"; do sp=""; for a in "${t_open[@]}"; do [[ ${a%:*} == "$s" ]] && sp+="o${a##*:}"; done; for a in "${t_rst[@]}"; do [[ ${a%:*} == "$s" ]] && sp+="r${a##*:}"; done; sig[${sp:-none}]=1; done
-    (( ${#smp[@]} >= 3 && ${#sig[@]} == 1 )) && [[ -z ${sig[none]:-} ]] && note "every sampled IP answered identically - probably a proxy/NVA answering for the whole range, not real hosts"
+    (( ${#smp[@]} >= 3 && ${#sig[@]} == 1 )) && [[ -z ${sig[none]:-} ]] && { mbox=1; note "every sampled IP answered identically - probably a proxy/NVA answering for the whole range, not real hosts"; }
     local -a ev=("${icmp_ok[@]:0:2}" "${t_open[@]:0:3}" "${t_rst[@]:0:2}")
     finding HIGH "Prefix $net is meant to be blackholed but answered ($(join_by ', ' "${ev[@]}"))"
   elif [[ $kd == *"Invalid argument"* || $kd == *"No route to host"* || $kd == *"Permission denied"* ]]; then
@@ -1964,6 +2040,9 @@ bh_verify() { # CIDR
   fi
   note "path: $hops"
   BH_SUM+=("$net: $verdict")
+  J_BH+=("$(jo prefix s "$net" verdict s "$verdict" samples r "$(ja s "${smp[@]}")" icmp_replies r "$(ja s "${icmp_ok[@]}")" \
+               tcp_open r "$(ja s "${t_open[@]}")" tcp_rst r "$(ja s "${t_rst[@]}")" rejected r "$(ja s "${icmp_err[@]}" "${t_unr[@]}")" \
+               middlebox b "$mbox" path s "$hops")")
 }
 
 sec_routing() {
@@ -1992,12 +2071,14 @@ sec_routing() {
   bh=$( { for typ in blackhole unreachable prohibit; do ip -4 route show table all type "$typ"; ip -6 route show table all type "$typ"; done; } 2>/dev/null | grep -v 'metric 4294967295' | sed 's/[[:space:]]*$//' | sort -u)
   if [[ -n $bh ]]; then
     while read -r l; do warn "$l"; done <<<"$bh"
+    mapfile -t KBH_LINES <<<"$bh"
     KBH=$(grep -c . <<<"$bh"); finding INFO "Kernel null routes on this VM: $(paste -sd';' <<<"$bh" | sed 's/;/; /g')"
   else good "None - this kernel isn't null-routing anything"; KBH=0; fi
 
   sub "Policy routing rules"
   rules=$(ip rule show 2>/dev/null | grep -vE '^(0|32766|32767):')
   if [[ -n $rules ]]; then while read -r l; do info "$l"; done <<<"$rules"; else none "Default rules only (local, main, default)"; fi
+  [[ -n $rules ]] && mapfile -t J_RULES <<<"$rules"
 
   sub "Kernel route lookup for key destinations"
   local -a dests=("1.1.1.1|internet")
@@ -2031,16 +2112,19 @@ sec_routing() {
           rows=("$(row DESTINATION TARGET STATE)")
           while IFS=$'\t' read -r dest via st; do
             [[ -n $dest ]] || continue
+            J_RT+=("$(jo dest s "$dest" target s "$via" state s "$st")")
             if [[ $st == blackhole ]]; then st="${C_RED}${C_B}blackhole${C_R}"; finding INFO "AWS route $dest -> $via is in state blackhole"; fi
             rows+=("$(row "$dest" "$via" "$st")")
           done <<<"$routes"
-          info "Route table for $AWS_SUBNET ($(xml_val routeTableId "$f"))"; tbl "${rows[@]}"
+          J_RT_STATUS=ok; J_RT_ID=$(xml_val routeTableId "$f")
+          info "Route table for $AWS_SUBNET ($J_RT_ID)"; tbl "${rows[@]}"
           note "Transit Gateway blackholes live in TGW route tables (ec2:SearchTransitGatewayRoutes), not here" ;;
-        000) none "EC2 API unreachable from this VM (no egress / no ec2 VPC endpoint)" ;;
-        *)   none "EC2 API answered HTTP $AWS_CODE ($(xml_val Code "$f")) - the role can't read route tables" ;;
+        000) J_RT_STATUS="EC2 API unreachable"; none "EC2 API unreachable from this VM (no egress / no ec2 VPC endpoint)" ;;
+        *)   J_RT_STATUS="denied (HTTP $AWS_CODE)"; none "EC2 API answered HTTP $AWS_CODE ($(xml_val Code "$f")) - the role can't read route tables" ;;
       esac
-    else none "No usable instance-role creds / AWS API path - can't read the VPC route table from here"; fi
+    else J_RT_STATUS="no instance-role creds / AWS API path"; none "No usable instance-role creds / AWS API path - can't read the VPC route table from here"; fi
   elif [[ $CLOUD == azure ]]; then
+    J_RT_STATUS="not visible from inside an Azure VM"
     none "Azure UDRs aren't visible from inside the VM. To confirm a \"None\" next hop (= blackhole):"
     note "az network nic list -g $AZ_RG --query \"[?virtualMachine.id!=null && ends_with(virtualMachine.id, '/$AZ_VM')].name\" -o tsv"
     note "az network nic show-effective-route-table -g $AZ_RG -n <nic> -o table      (look for Next Hop Type = None)"
@@ -2081,6 +2165,7 @@ sec_local() {
     esac
     who=$(grep -oE '\("[^"]+",pid=[0-9]+' <<<"$proc" | head -n1 | sed -E 's/\("([^"]+)",pid=([0-9]+)/\1 (pid \2)/')
     rows+=("$(row "$proto" "$addr" "$port" "$exp" "${who:--}")")
+    J_LISTEN+=("$(jo proto s "$proto" address s "$addr" port n "$port" exposure s "$exp" process s "${who:-}")")
   done < <(ss -tulnp 2>/dev/null | tail -n +2)
   if (( ${#rows[@]} > 1 )); then tbl "${rows[@]}"; else none "No listening sockets visible"; fi
   (( EUID == 0 )) || note "process names for other users' sockets need root"
@@ -2098,6 +2183,7 @@ sec_local() {
     IFS='|' read -r ip port loc who <<<"$key"
     wl=$(where_is "$ip")
     rows+=("$(row "$ip" "$port" "$loc" "$who" "${agg[$key]}" "$wl")")
+    J_EST+=("$(jo peer s "$ip" port n "$port" local_port n "$loc" process s "$who" count n "${agg[$key]}" where s "$wl")")
     [[ $wl == *"other private"* ]] && HINTS+=("$ip|established TCP :$port")
     [[ $wl == *internet* ]] && finding INFO "Live connection to internet host $ip:$port (${who})"
   done
@@ -2108,6 +2194,7 @@ sec_local() {
 
   sub "Network / cloud file systems"
   local m; m=$(awk '$3 ~ /^(nfs|nfs4|cifs|smb3|smbfs|fuse\.blobfuse2?|fuse\.s3fs|fuse\.goofys|fuse\.mountpoint-s3|lustre|efs|9p)$/ { print $3 "  " $1 "  ->  " $2 }' /proc/mounts 2>/dev/null)
+  [[ -n $m ]] && mapfile -t J_MOUNTS <<<"$m"
   if [[ -n $m ]]; then while read -r l; do info "$l"; done <<<"$m"; else none "None mounted"; fi
 
   sub "Host firewall"
@@ -2123,8 +2210,8 @@ sec_local() {
   sub "Misc"
   local found=0
   if [[ -S /var/run/docker.sock ]]; then
-    if [[ -w /var/run/docker.sock ]]; then warn "Docker socket is writable by $(id -un) (root-equivalent)"; (( EUID == 0 )) || finding MED "Writable docker.sock for $(id -un)"
-    else info "Docker socket present (not writable by $(id -un))"; fi
+    if [[ -w /var/run/docker.sock ]]; then warn "Docker socket is writable by $(id -un) (root-equivalent)"; LOCAL_DOCKER=writable; (( EUID == 0 )) || finding MED "Writable docker.sock for $(id -un)"
+    else info "Docker socket present (not writable by $(id -un))"; LOCAL_DOCKER=present; fi
     found=1
   fi
   for m in amazon-ssm-agent waagent azuremonitoragent omsagent himds; do pgrep -x "$m" >/dev/null 2>&1 && { info "Agent running: $m"; found=1; }; done
@@ -2189,6 +2276,85 @@ sec_summary() {
   printf '\n   %sruntime %s · netrecon v%s%s\n\n' "$C_GRY" "$(fmt_ms $(( NOW_MS - RUN_T0 )))" "$VERSION" "$C_R"
 }
 
+# ═══════════════════════════════════════════════════════════════════════════════ JSON output
+# One file per run for netrecon2csv.py. "environment" starts as INSERT_HERE - set it to the
+# subscription/tenancy/account name before parsing. Secrets are never written (keys masked).
+json_doc() { # prints the document from write_json's locals (bash scoping is dynamic)
+  printf '{\n  "environment": "INSERT_HERE",\n  "environment_hint": "%s",\n' "$JESC"
+  printf '  "schema": "netrecon/1",\n  "script_version": "%s",\n' "$VERSION"
+  printf '  "run": %s,\n  "cloud": %s,\n  "network": %s,\n  "discovery": %s,\n  "scan": %s,\n' "$run" "$cloud" "$network" "$discovery" "$scan"
+  printf '  "egress": %s,\n  "routing": %s,\n  "identity": %s,\n  "local": %s,\n  "findings": %s\n}\n' "$egress" "$routing" "$identity" "$loc" "$(ja r "${fj[@]}")"
+}
+write_json() {
+  local f=$JSON_FILE base hint s id ip p run cloud network discovery scan egress routing identity loc az="null" aws="null"
+  local -a sk=() sh=() op=() et=() hn=() fj=(); local -A hseen=()
+  if [[ -z $f ]]; then
+    if [[ -n $OUTFILE ]]; then
+      base=${OUTFILE##*/}
+      if [[ $base == *.* ]]; then f="${OUTFILE%.*}.json"; else f="$OUTFILE.json"; fi
+      [[ $f == "$OUTFILE" ]] && f="$OUTFILE.netrecon.json"
+    else f="./netrecon-$(hostname)-$(date +%Y%m%d-%H%M%S).json"; fi
+  fi
+  case $CLOUD in
+    azure) hint="Azure · subscription ${AZ_SUB:-?} · resource group ${AZ_RG:-?}" ;;
+    aws)   hint="AWS · account ${AWS_ACCOUNT:-?} · ${AWS_VPC:-?}" ;;
+    *)     hint="no cloud metadata · $(hostname)" ;;
+  esac
+  now_ms_v
+  run=$(jo started s "${RUN_STARTED:-}" finished s "$(date -Iseconds)" runtime_s n "$(( (NOW_MS - RUN_T0) / 1000 ))" hostname s "$(hostname)" \
+           fqdn s "${RUN_FQDN:-}" user s "$(id -un)" root b "$(( EUID == 0 ))" os s "${RUN_OS:-}" kernel s "${RUN_KERNEL:-}" args s "$NR_ARGV" \
+           ports s "${PORT_DESC:-}" tcp_timeout_s s "$TCP_TIMEOUT" targets r "$(ja s "${TARGETS[@]}")" blackhole_prefixes r "$(ja s "${BLACKHOLES[@]}")")
+  if [[ $CLOUD == azure ]]; then
+    az=$(jo tenant_id s "${AZ_TENANT:-}" subscription_id s "${AZ_SUB:-}" resource_group s "${AZ_RG:-}" vm_name s "${AZ_VM:-}" vm_id s "${AZ_VMID:-}" \
+            location s "${AZ_LOC:-}" zone s "${AZ_ZONE:-}" vm_size s "${AZ_SIZE:-}" scale_set s "${AZ_VMSS:-}" image s "${AZ_IMAGE:-}" \
+            tags s "${AZ_TAGS:-}" cloud_environment s "${AZ_ENV:-}" nics r "$(ja r "${J_AZNIC[@]}")")
+  elif [[ $CLOUD == aws ]]; then
+    aws=$(jo account_id s "${AWS_ACCOUNT:-}" region s "${AWS_REGION:-}" az s "${AWS_AZ:-}" instance_id s "${AWS_IID:-}" name_tag s "${AWS_NAME:-}" \
+             instance_type s "${AWS_TYPE:-}" ami s "${AWS_AMI:-}" public_ip s "${AWS_PUBIP:-}" imdsv1 b "${AWS_V1:-0}" \
+             instance_profile s "${AWS_PROFILE_ARN:-}" vpc_id s "${AWS_VPC:-}" subnet_id s "${AWS_SUBNET:-}" subnet_cidr s "${AWS_SUBNET_CIDR:-}" \
+             enis r "$(ja r "${J_AWSENI[@]}")")
+  fi
+  cloud=$(jo provider s "${CLOUD:-none}" azure r "$az" aws r "$aws")
+  network=$(jo interfaces r "$(ja r "${J_IF[@]}")" local_subnets r "$(ja s "${LOCAL_NETS[@]}")" default_gateway s "${DEF_GW:-}" \
+               default_dev s "${DEF_DEV:-}" dns_servers r "$(ja r "${J_DNS[@]}")" search_domains r "$(ja s ${NET_SEARCH:-})" \
+               proxy s "$( [[ -n ${PROXY_URL:-} ]] && redact_url "$PROXY_URL")" ip_forwarding b "$( [[ ${NET_FWD:-0} == 1 ]] && echo 1)" ipv6 s "${NET_V6:-}")
+  for s in "${SKIPPED[@]}"; do sk+=("$(jo range s "${s%%|*}" reason s "${s#*|}")"); done
+  discovery=$(jo ranges r "$(ja r "${J_DISC[@]}")" skipped r "$(ja r "${sk[@]}")")
+  for ip in "${SCAN_HOSTS[@]}"; do
+    op=()
+    for p in ${SOPEN[$ip]:-}; do op+=("$(jo port n "$p" service s "$(svc "$p")" banner s "${BANNER[$ip $p]:-}")"); done
+    sh+=("$(jo ip s "$ip" range s "${HOST_RANGE[$ip]:-}" open r "$(ja r "${op[@]}")" rst r "$(ja n ${SRST[$ip]:-})" filtered n "${SFILT[$ip]:-0}")")
+  done
+  scan=$(jo performed b "${SCAN_DONE:-0}" ports s "${PORT_DESC:-}" port_count n "${#PORTS[@]}" hosts r "$(ja r "${sh[@]}")" summary s "${SCAN_SUM:-}")
+  for id in "${EG_IDS[@]}"; do
+    et+=("$(jo id s "$id" area s "${EG_AREA[$id]}" label s "${EG_LABEL[$id]}" target s "${EG_TARGET[$id]}" class s "${EG_CLASS[$id]}" \
+               result s "${EG_RES[$id]:-}" detail s "${EG_DET[$id]:-}")")
+  done
+  egress=$(jo verdict s "${VERDICT:-}" verdict_class s "${VCLASS:-}" tests r "$(ja r "${et[@]}")" open_strong r "$(ja s "${EG_OPEN_STRONG[@]}")" \
+              open_soft r "$(ja s "${EG_OPEN_SOFT[@]}")" open_cloud r "$(ja s "${EG_OPEN_CLOUD[@]}")" caveats r "$(ja s "${EG_CAV[@]}")" \
+              ports_open n "${EG_PR:-0}" ports_tested n "${EG_PT:-0}")
+  routing=$(jo kernel_null_routes r "$(ja s "${KBH_LINES[@]}")" policy_rules r "$(ja s "${J_RULES[@]}")" \
+               cloud_route_table r "$(jo status s "${J_RT_STATUS:-n/a}" id s "${J_RT_ID:-}" routes r "$(ja r "${J_RT[@]}")")" \
+               blackhole_checks r "$(ja r "${J_BH[@]}")")
+  identity=$(jo summary r "$(ja s "${ID_SUMMARY[@]}")" azure_identities r "$(ja r "${J_AZID[@]}")" aws_roles r "$(ja r "${J_AWSROLE[@]}")" \
+                disk_credentials r "$(ja r "${J_DISK[@]}")" userdata_sources r "$(ja s "${UD_SOURCES[@]}")" userdata_secrets r "$(ja s "${UD_SECRETS[@]}")")
+  for s in "${HINTS[@]}"; do [[ -n ${hseen[${s%%|*}]:-} ]] && continue; hseen[${s%%|*}]=1; hn+=("$(jo ip s "${s%%|*}" why s "${s#*|}")"); done
+  loc=$(jo listening r "$(ja r "${J_LISTEN[@]}")" established r "$(ja r "${J_EST[@]}")" mounts r "$(ja s "${J_MOUNTS[@]}")" \
+           docker_socket s "${LOCAL_DOCKER:-}" seen_elsewhere r "$(ja r "${hn[@]}")")
+  for s in "${FINDINGS[@]}"; do fj+=("$(jo severity s "${s%%|*}" text s "${s#*|}")"); done
+  jesc "$hint"
+  if ! { json_doc > "$f"; } 2>/dev/null; then
+    warn "Couldn't write $f - saving the JSON to /tmp instead"
+    f="/tmp/${f##*/}"
+    { json_doc > "$f"; } 2>/dev/null || { warn "Couldn't write the JSON results anywhere"; return; }
+  fi
+  if (( EUID == 0 )) && [[ -n ${SUDO_USER:-} ]]; then   # so you can scp them off without sudo
+    chown "$SUDO_USER" "$f" 2>/dev/null
+    [[ -n $OUTFILE ]] && chown "$SUDO_USER" "$OUTFILE" 2>/dev/null
+  fi
+  printf '   %sJSON for the report table: %s  (set "environment" first)%s\n\n' "$C_GRY" "$f" "$C_R"
+}
+
 # ═══════════════════════════════════════════════════════════════════════════════ main
 validate() {
   local c p a b; local -a out=()
@@ -2219,7 +2385,7 @@ main() {
     exec > >(tee >(sed -u 's/\x1b\[[0-9;]*m//g' >> "$OUTFILE")) 2>&1
     TEE_PID=$!
   fi
-  now_ms_v; RUN_T0=$NOW_MS
+  now_ms_v; RUN_T0=$NOW_MS; RUN_STARTED=$(date -Iseconds)
   printf '\n %snetrecon v%s%s   %s%s%s   %s   %s\n' "$C_B$C_CYN" "$VERSION" "$C_R" "$C_B" "$(hostname)" "$C_R" "$(date '+%Y-%m-%d %H:%M:%S %Z')" "$(id -un)$( (( EUID == 0 )) || printf ' %s(not root - partial coverage)%s' "$C_YEL" "$C_R")"
   printf ' %stargets: %s · blackhole checks: %s · ports: %s · timeout %ss · parallel %s%s\n' "$C_GRY" \
     "${TARGETS[*]:-local subnet only}" "${BLACKHOLES[*]:-none}" "$PORT_DESC" "$TCP_TIMEOUT" "$PAR" "$C_R"
@@ -2234,6 +2400,7 @@ main() {
   sec_routing
   sec_local
   sec_summary
+  write_json
 }
 
 TMPD=$(mktemp -d "${TMPDIR:-/tmp}/netrecon.XXXXXX") || { echo "mktemp failed" >&2; exit 1; }
